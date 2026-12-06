@@ -82,20 +82,47 @@ export class Executor {
     }
   }
 
-  /** T2: one transaction moves the run pending → running and writes the attempt. */
+  /**
+   * T2: one transaction moves the run pending → running and writes the attempt.
+   *
+   * A pending run whose schedule was deleted is canceled here instead of started. Deleting cancels
+   * pending runs, but a run can become pending again afterwards: graceful shutdown puts a run it
+   * interrupted back to pending (DESIGN.md §6.25). Checking at the one place every run starts from
+   * covers that path and any future one.
+   */
   private startNext(): Started | null {
     const now = this.clock.now();
-    return this.repo.transaction(() => {
-      const run = this.repo.nextPendingRun(now);
-      if (!run) return null;
-      const schedule = this.repo.getSchedule(run.scheduleId) as Schedule;
-      const attemptId = newId();
-      const attemptNo = this.repo.markRunRunning(run.id, attemptId, schedule.revision);
-      /* v8 ignore next -- single process: nothing else can take the run between SELECT and UPDATE */
-      if (attemptNo === null) return null;
-      this.repo.insertAttempt({ id: attemptId, runId: run.id, attemptNo, bootId: this.opts.bootId, startedAt: now });
-      return { run, schedule, attemptId, attemptNo, startedAt: now, startedMono: this.clock.monotonic() };
+    const canceled: Run[] = [];
+    const started = this.repo.transaction((): Started | null => {
+      for (;;) {
+        const run = this.repo.nextPendingRun(now);
+        if (!run) return null;
+        const schedule = this.repo.getSchedule(run.scheduleId) as Schedule;
+        if (schedule.deletedAt !== null) {
+          this.repo.cancelPendingRuns(schedule.id, 'schedule deleted', now);
+          canceled.push(run);
+          continue;
+        }
+        return this.startAttempt(run, schedule, now);
+      }
     });
+    for (const run of canceled) {
+      this.log.warn(
+        { event: 'run.canceled', reason: 'schedule deleted', run_id: run.id, schedule_id: run.scheduleId, idempotency_key: run.idempotencyKey },
+        'pending run of a deleted schedule canceled, not started',
+      );
+    }
+    return started;
+  }
+
+  /** Runs inside the T2 transaction. */
+  private startAttempt(run: Run, schedule: Schedule, now: number): Started | null {
+    const attemptId = newId();
+    const attemptNo = this.repo.markRunRunning(run.id, attemptId, schedule.revision);
+    /* v8 ignore next -- single process: nothing else can take the run between SELECT and UPDATE */
+    if (attemptNo === null) return null;
+    this.repo.insertAttempt({ id: attemptId, runId: run.id, attemptNo, bootId: this.opts.bootId, startedAt: now });
+    return { run, schedule, attemptId, attemptNo, startedAt: now, startedMono: this.clock.monotonic() };
   }
 
   /**

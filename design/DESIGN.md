@@ -430,7 +430,9 @@ will be a per-schedule choice.
 ### 4.6 Graceful shutdown (SIGTERM, e.g. a deploy)
 Stop claiming, stop accepting HTTP, wait up to `SHUTDOWN_GRACE_SECONDS` for running children; for
 any still running, signal their groups and mark the attempts `interrupted` with cause `shutdown`. They re-run on the next
-boot, which is consistent with the guarantee. Compose sets `stop_grace_period` above that value.
+boot, which is consistent with the guarantee, unless their schedule was deleted meanwhile: the executor
+cancels a pending run of a deleted schedule instead of starting it (§6.25, review fix). Compose sets
+`stop_grace_period` above that value.
 
 ### 4.7 The tick loop
 Sleep until `min(next_due_at)`, capped at 1 s, and wake early when a schedule is created or resumed.
@@ -563,7 +565,11 @@ construction. No separate `Idempotency-Key` header is needed.
 24. Overlap. → §4.3.
 25. Schedule paused or deleted while it has a pending or running run. → Pending runs are canceled
     with a reason; a running one is allowed to finish. If the service crashes during that run,
-    recovery re-runs it for a paused schedule and cancels it for a deleted one (§4.5).
+    recovery re-runs it for a paused schedule and cancels it for a deleted one (§4.5). *Review fix:*
+    a graceful shutdown during that run used to put it back to `pending` without checking, so a
+    deleted schedule's job ran again after a deploy. Now the executor checks before every start: a
+    pending run whose schedule is deleted is canceled (`schedule deleted`, event `run.canceled`).
+    The check sits where every run starts, so it covers any path that leaves such a run pending.
 25a. Import (`upsert`) changes a schedule while one of its runs is executing. → The running attempt
     keeps the old command; `next_due_at` is recomputed if the timing changed; the change is logged.
 
@@ -682,7 +688,12 @@ gate and removed rather than excluded; a DST expectation that was wrong (croner 
 03:00, now pinned); and two of the tests' own mistakes. The chaos test has not found a guarantee
 violation.
 
----
+A later code review (reading the code against this document, not a test) found bugs in code that
+had 100 % coverage:
+- A deleted schedule's job re-ran after a graceful restart (§6.25).
+
+Each has a regression test that fails on the old code. Coverage shows that every line ran; it does
+not show that every behaviour was checked.
 
 ## 8. Cross-cutting concerns
 

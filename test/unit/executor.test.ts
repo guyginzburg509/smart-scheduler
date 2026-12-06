@@ -262,6 +262,29 @@ describe('graceful shutdown', () => {
     expect(repo.getRun(runId)?.status).toBe('succeeded'); // not put back to pending, not re-run
     expect(attempts(runId)[0]?.status).toBe('succeeded');
   });
+
+  it('bug A: a schedule deleted mid-run, then a graceful restart: its run is canceled, never started again', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { schedule, runId } = pending();
+    const ex = make({ killGraceMs: 1000 });
+    ex.pump();
+    // Deleted while running (delete lets a running run finish), then a deploy interrupts it.
+    repo.updateSchedule({ ...schedule, deletedAt: clock.t, nextDueAt: null });
+    const done = ex.shutdown(5000);
+    await vi.advanceTimersByTimeAsync(8000);
+    await done;
+    expect(repo.getRun(runId)?.status).toBe('pending'); // shutdown re-queues without looking at the schedule
+
+    // Next boot: another schedule also has a pending run, due later.
+    clock.advance(1000);
+    const other = pending();
+    spawner.requests.length = 0;
+    make().pump();
+    expect(repo.getRun(runId)).toMatchObject({ status: 'canceled', statusReason: 'schedule deleted' });
+    expect(attempts(runId)).toHaveLength(1); // only the interrupted attempt; no second one
+    expect(spawner.requests.map((r) => r.env.SCHEDULER_RUN_ID)).toEqual([other.runId]); // the queue moved on
+    expect(logs.events('run.canceled')[0]).toMatchObject({ run_id: runId, reason: 'schedule deleted' });
+  });
 });
 
 describe('result mapping', () => {
