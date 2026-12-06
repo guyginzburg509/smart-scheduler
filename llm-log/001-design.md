@@ -1,7 +1,7 @@
 # 001 — Initial design
 
 - **Tool:** Claude Code (Claude Opus 5.5)
-- **Commit:** _(fill in after commit)_
+- **Commit:** `8ab67b0` (first commit including design docs etc.)
 - **Outcome:** DESIGN.md draft, .gitignore, git init. No code yet.
 
 ## Prompt (unedited)

@@ -1,0 +1,12 @@
+node_modules
+dist
+coverage
+data
+.git
+.github
+Assignment
+llm-log
+design
+*.log
+.env
+.env.*

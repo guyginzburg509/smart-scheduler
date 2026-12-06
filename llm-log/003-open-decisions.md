@@ -1,7 +1,7 @@
 # 003 — Settling the open decisions + GitHub setup
 
 - **Tool:** Claude Code (Claude Opus 5.5)
-- **Commit:** _(fill in after commit)_
+- **Commit:** `8ab67b0` (first commit including design docs etc.)
 - **Outcome:** design/DESIGN.md §4.3 and §12 updated (all decisions closed). GitHub CLI re-authenticated.
 
 ## Prompts (unedited, in order)

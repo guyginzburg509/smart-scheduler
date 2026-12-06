@@ -1,7 +1,7 @@
 # 002 — Design review (revision 2)
 
 - **Tool:** Claude Code (Claude Opus 5.5)
-- **Commit:** _(fill in after commit)_
+- **Commit:** `8ab67b0` (first commit including design docs etc.)
 - **Outcome:** design/DESIGN.md revision 2. No code yet.
 
 ## Prompt A (unedited)

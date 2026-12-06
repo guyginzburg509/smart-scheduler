@@ -1,0 +1,40 @@
+name: smart-scheduler
+
+services:
+  scheduler:
+    build: .
+    image: smart-scheduler:local
+    # tini as PID 1: reaps zombie processes and forwards signals (DESIGN.md §6.7).
+    init: true
+    restart: unless-stopped
+    # Localhost only: this service runs arbitrary commands by design (DESIGN.md §6.31).
+    ports:
+      - "127.0.0.1:${PORT:-8080}:8080"
+    environment:
+      # Set API_TOKEN in a .env file next to this one. The fallback is for local trials only,
+      # and the service logs a warning while it is in use.
+      API_TOKEN: ${API_TOKEN:-change-me-local-dev-token}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      MAX_CONCURRENT_RUNS: ${MAX_CONCURRENT_RUNS:-8}
+      SHUTDOWN_GRACE_SECONDS: ${SHUTDOWN_GRACE_SECONDS:-30}
+    volumes:
+      # A named volume, never a Windows bind mount: SQLite's WAL locking needs a real Linux filesystem.
+      - scheduler-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # Longer than SHUTDOWN_GRACE_SECONDS + KILL_GRACE_SECONDS, so a deploy lets running jobs finish.
+    stop_grace_period: 45s
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  scheduler-data:

@@ -14,3 +14,7 @@ data/
 .idea/
 # Assignment brief (company material) - not published
 Assignment/
+
+# Machine-local build settings (e.g. an antivirus root CA)
+docker-compose.override.yml
+certs/
