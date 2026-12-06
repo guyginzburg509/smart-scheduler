@@ -117,6 +117,8 @@ flowchart LR
     repo --> db
 ```
 
+Rendered: [PNG](Architecture%20Flow%20Diagram.png) · [PDF](Architecture%20Flow%20Diagram.pdf)
+
 Modules (each one injected, so each can be tested on its own):
 
 | Module | Responsibility | Injected dependencies |
@@ -333,6 +335,8 @@ sequenceDiagram
     Note over E,DB: CP5 · T3 write fails → log result, exit non-zero → recovery re-runs
     DB-->>E: committed → run succeeded / failed / timed_out
 ```
+
+Rendered: [PNG](The%20run%20lifecycle%20-%20Happy%20Path%20%28Sequence%20Diagram%29.png) · [PDF](The%20run%20lifecycle%20-%20Happy%20Path%20%28Sequence%20Diagram%29.pdf)
 
 Crash at any point, and what recovery does (this is what the kill test checks at each point):
 
