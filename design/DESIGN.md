@@ -1,8 +1,10 @@
 # DESIGN.md — A scheduler you can trust
 
-> **Status: Design agreed (revision 3). Phase 1 implemented, with the kill test, chaos test and
-> unit tests (100 % coverage gate). README and CI are next.** Where the implementation changed
-> the design, the section says so ("changed during implementation", "audit fix").
+> **Status: Phase 1 (every must-have) is implemented and tested: kill tests, chaos test, unit tests
+> with a 100 % coverage gate, CI on every push. Phase 2 (the nice-to-haves) is not started; see
+> the README's "What I did not finish".** Where the implementation changed the design, the section
+> says so: "changed during implementation", "audit fix" (found by a failure audit before the
+> tests), or "review fix" (found by reading the code against this document afterwards).
 > This file is written for whoever picks the service up after me. Once code exists, this file must
 > describe what the code *actually* does. Any section that is still only a plan is marked **(planned)**.
 
@@ -214,12 +216,12 @@ run_attempts(                  -- one row per physical execution
   interrupt_cause TEXT NULL,  -- crash | shutdown  (only `crash` counts toward the poison-pill cap)
   pid INTEGER NULL, pgid INTEGER NULL,
   proc_start_ticks INTEGER NULL,  -- from /proc/<pid>/stat; guards the orphan kill against PID reuse
-  started_at, finished_at, duration_ms, exit_code, signal, error TEXT NULL,
-  stdout_tail BLOB NULL, stderr_tail BLOB NULL        -- planned (nice-to-have: output capture)
+  started_at, finished_at, duration_ms, exit_code, signal, error TEXT NULL
+  -- output capture (nice-to-have) would add stdout_tail / stderr_tail BLOB columns by a migration
 )
 UNIQUE(run_id, attempt_no);
 
-meta(key PK, value)            -- schema_version, last_boot_id, …
+meta(key PK, value)            -- last_boot_id (the schema version is SQLite's PRAGMA user_version)
 ```
 
 ### 3.3 Why two tables (`runs` + `run_attempts`)
@@ -450,7 +452,7 @@ evaluated in the schedule's timezone by `croner`.
 
 | Method & path | Notes |
 |---|---|
-| `POST /v1/schedules` | Validates everything. `409` on a duplicate live `name`. Returns `next_due_at`. |
+| `POST /v1/schedules` | Validates everything. `201` when created; `200` with the existing schedule when the same `name`, definition and status already exist (a retried POST); `409` when the name exists with a different definition or status. Returns `next_due_at`. |
 | `GET /v1/schedules?status=&limit=&cursor=` | Keyset pagination |
 | `GET /v1/schedules/:id` | `404` if deleted |
 | `POST /v1/schedules/:id/pause` / `resume` | Idempotent: pausing a paused schedule returns `200` with the same state |
@@ -648,6 +650,7 @@ and kills it with real signals. Commands write `start <key> <attempt>` / `end <k
 |---|---|---|
 | **Headline kill test** | Waits until a command is really running, `SIGKILL`s the service from outside, restarts it. | Attempt 1 `interrupted` (crash), attempt 2 `succeeded`, **same idempotency key**, `possible_duplicate: true`, different boot ids; recovery killed the orphaned command (`start1` with no `end1` in the marker file). |
 | **One test per crash point** | `SCHEDULER_FAULT` makes the service `SIGKILL` itself exactly at CP1–CP5 (§4.1). | Each row of the crash table holds: e.g. `after_start` → the command never ran but the run shows a possible duplicate; `after_spawn` → the orphan can't be found and runs twice, visibly; `while_running` → the orphan is killed before it finishes; `before_finish` → re-run, visibly. |
+| **Port clash after a crash** | `SIGKILL` mid-run, then a boot whose port is already taken, then a normal boot. | The failed boot starts no job (no attempt row, no `start` marker): it exits before running anything (§4.5 step 5). The normal boot then recovers as usual. |
 | **Chaos test** | 12 rounds (default) of: `SIGKILL` at a random moment, a random crash point, or a graceful `SIGTERM`; three schedules, one overlapping, two whose commands fail at random. Seeded; the seed is printed and in every failure message (`CHAOS_SEED`, `CHAOS_ROUNDS`). | After a final clean run, **every invariant** below over the whole history. Also asserts it actually crashed things (at least one crash interruption), so it can't pass vacuously. |
 
 The invariants (`checkGuarantee` in the harness), i.e. the guarantee written as checks:
@@ -678,7 +681,9 @@ kill only when pid **and** start time match, the crash cap, shutdowns not counti
 schedules, idempotency); misfire with and without the row cap, overlap skip, a duplicate claim
 rejected by the DB, a broken schedule isolated by its savepoint, repeated tick failures → exit; DST
 pinned; validation of every input rule; import atomicity, dry run, secrets; every API route and
-error code; a damaged DB file and a failed integrity check. Real-process tests (`ShellSpawner`,
+error code; a damaged DB file and a failed integrity check; a deleted schedule's interrupted run
+being canceled rather than started; the tick loop never spinning on a failure; the output tail
+cut on a UTF-8 character boundary. Real-process tests (`ShellSpawner`,
 `/proc` probe) run on Linux.
 
 ### 7.3 Coverage and how to run
@@ -690,7 +695,7 @@ error code; a damaged DB file and a failed integrity check. Real-process tests (
   process can't fail), and it states why. Other unreachable branches were deleted, not ignored.
 - On Windows the POSIX-only tests are skipped, so the threshold is not applied there (the only
   place it is relaxed). **`npm run test:docker` runs the full suite, with the gate, on Linux from
-  any OS.** `npm test` runs it natively on Linux/macOS (CI uses it).
+  any OS.** `npm test` runs it natively on Linux (CI uses it); macOS is untested.
 - Vitest 5 needs Node ≥ 22.12 locally.
 
 ### 7.4 What writing the tests found
@@ -708,6 +713,9 @@ had 100 % coverage:
 - The tick loop could spin at full CPU: after a failed claim (§6.18a) or a failed tick (§6.8b),
   an overdue schedule made the next delay 0. The existing tick-failure test missed it because its
   mock also made the delay query fail, which happened to give the safe delay.
+- A boot that couldn't open its port had already started jobs, orphaning them (§4.5 step 5).
+- Re-creating a schedule with the same definition but a different status returned `200` (§5).
+- The output tail could start with half a UTF-8 character (§6.23).
 
 Each has a regression test that fails on the old code. Coverage shows that every line ran; it does
 not show that every behaviour was checked.
@@ -726,8 +734,8 @@ not show that every behaviour was checked.
   scope** per the brief.
 - **Security:** §6 items 31–33.
 - **Testability:** injected clock, spawner and probe; fault points; pure domain functions.
-- **Deployability:** multi-stage Dockerfile (`node:22-bookworm-slim`, `npm ci --omit=dev`,
-  non-root), compose with a named volume, `init: true`, `restart: unless-stopped`, a healthcheck,
+- **Deployability:** multi-stage Dockerfile (`node:24-bookworm-slim`; dev dependencies pruned from
+  the runtime image; non-root), compose with a named volume, `init: true`, `restart: unless-stopped`, a healthcheck,
   `stop_grace_period`; config from env only, validated at boot; migrations at boot.
   Building behind a TLS-inspecting proxy or antivirus: the Dockerfile accepts an optional build
   secret `extra_ca` (a PEM root certificate) for `npm ci`, supplied by a git-ignored
@@ -800,13 +808,15 @@ the end of phase 1's API list, never from recovery or the kill tests.
 **Phase 1: must-have (to finish first).** Skeleton + config + DB/migrations → domain (time
 computation, validation) → repo → scheduler tick + claim → executor → recovery → API (CRUD, runs,
 import/export) → **kill tests** → Dockerfile/compose → CI → README. Small commits with an `llm-log/`
-entry for each.
+entry for each. *(What happened: the first three commits were large, one per working session; from
+the review fixes on, each fix is its own commit with its test. History was not rewritten.)*
 
 **Phase 2: nice-to-have, in order of value to the guarantee.**
 1. `/metrics` (`/healthz` already exists in phase 1; the transition log events are the hooks).
 2. Retries with exponential backoff and full jitter (`not_before` on `runs`; a retry is just another
    attempt with the same key).
-3. Output capture (`stdout_tail`/`stderr_tail` columns already in the schema).
+3. Output capture (a migration adds `stdout_tail`/`stderr_tail` to `run_attempts`; the 4 KB tail is
+   already collected in memory, §4.4).
 4. Chaos mode in the service itself (`CHAOS=1`: random self-`SIGKILL` + random command failure).
    The test-level chaos (§7.1) already exists in phase 1; this would make it a runtime mode.
 
@@ -828,4 +838,5 @@ Decided:
 8. **Overlap: `skip`** always in phase 1, with reason `overlap` and a `run.skipped` log event;
    runs record `schedule_revision`. Revision-aware queueing is deferred (§4.3).
 
-Nothing is open. Ready to implement phase 1.
+Still open: nothing blocks phase 1. The next steps are listed in the README ("What I did not
+finish").

@@ -1,7 +1,7 @@
 # 004 — Design questions (revision 3)
 
 - **Tool:** Claude Code (Claude Opus 5.5)
-- **Commit:** "implemented phase 1 scheduler service and docker setup" (the second commit)
+- **Commit:** `44c740a` (implemented phase 1 scheduler service and docker setup)
 - **Outcome:** design/DESIGN.md revision 3: Mermaid diagrams (architecture, run lifecycle),
   "Why SQLite" (§3.1), runs vs run_attempts explained and the copied columns removed (§3.3),
   id vs name (§3.4), cursor pagination explained (§5), Windows/Docker scope clarified (§10.10).

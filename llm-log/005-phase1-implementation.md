@@ -1,7 +1,7 @@
 # 005 — Phase 1 implementation (service + Docker)
 
 - **Tool:** Claude Code (Claude Opus 5.5)
-- **Commit:** "implemented phase 1 scheduler service and docker setup" (the second commit)
+- **Commit:** `44c740a` (implemented phase 1 scheduler service and docker setup)
 - **Outcome:** src/ (config, SQLite + migrations, domain, repository, scheduler, executor,
   recovery, service, API), Dockerfile, docker-compose.yml. Tested by hand in Docker, including a
   real SIGKILL mid-run. DESIGN.md synced with the code.
