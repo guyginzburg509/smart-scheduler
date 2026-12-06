@@ -45,7 +45,9 @@ export class ScheduleService {
 
   /**
    * Idempotent create (DESIGN.md §5): the live `name` is the natural idempotency key. The same name
-   * with an identical definition returns the existing schedule; with a different one, 409.
+   * with an identical definition and status returns the existing schedule; anything else is 409.
+   * A different status is a conflict too: answering 200 would tell the caller its schedule is
+   * active when it is paused (or the reverse). Status changes go through pause/resume.
    */
   create(body: unknown): { schedule: Schedule; created: boolean } {
     const input = ScheduleInput.parse(body);
@@ -53,8 +55,9 @@ export class ScheduleService {
     const result = this.repo.transaction(() => {
       const existing = this.repo.getLiveScheduleByName(def.name);
       if (existing) {
-        if (sameDefinition(existing, def)) return { schedule: existing, created: false };
-        throw new AppError(409, 'name_conflict', `a schedule named '${def.name}' already exists with a different definition`, {
+        if (sameDefinition(existing, def) && existing.status === input.status) return { schedule: existing, created: false };
+        const what = sameDefinition(existing, def) ? `status ${existing.status} (use pause/resume)` : 'a different definition';
+        throw new AppError(409, 'name_conflict', `a schedule named '${def.name}' already exists with ${what}`, {
           id: existing.id,
         });
       }

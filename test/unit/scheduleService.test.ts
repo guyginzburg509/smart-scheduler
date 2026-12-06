@@ -55,6 +55,16 @@ describe('create', () => {
     const a = svc.create(body);
     const e = err(() => svc.create({ ...body, command: 'other' }));
     expect([e.status, e.code, e.details]).toEqual([409, 'name_conflict', { id: a.schedule.id }]);
+    expect(e.message).toMatch(/different definition/);
+  });
+
+  it('the same definition with a different status is a 409 too, not a 200 that hides the difference', () => {
+    const a = svc.create(body);
+    svc.pause(a.schedule.id);
+    const e = err(() => svc.create(body)); // asks for an active schedule; the existing one is paused
+    expect([e.status, e.code, e.details]).toEqual([409, 'name_conflict', { id: a.schedule.id }]);
+    expect(e.message).toMatch(/status paused \(use pause\/resume\)/);
+    expect(svc.create({ ...body, status: 'paused' }).created).toBe(false); // matching status: idempotent
   });
 
   it('invalid input throws a ZodError (mapped to 400 by the API)', () => {

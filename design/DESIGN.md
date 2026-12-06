@@ -482,8 +482,9 @@ validate returns `400`. `limit` defaults to 50, maximum 200.
 
 **API-level idempotency.** A client that retries `POST /v1/schedules` after a timeout must not
 create two schedules. The unique live `name` is the natural idempotency key: re-posting an
-**identical** definition returns `200` with the existing schedule; the same name with a
-**different** definition returns `409`. Pause, resume, delete and import are idempotent by
+**identical** definition and status returns `200` with the existing schedule; the same name with a
+**different** definition or status returns `409` (a `200` would hide that the schedule is, say,
+paused when the caller asked for active; status changes go through pause/resume. *Review fix*). Pause, resume, delete and import are idempotent by
 construction. No separate `Idempotency-Key` header is needed.
 
 ---
