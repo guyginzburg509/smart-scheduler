@@ -183,6 +183,58 @@ describe('loop', () => {
     expect(sch.lastTickAt).toBeNull(); // /healthz would report unhealthy meanwhile
   });
 
+  it('bug B: a schedule whose claim always fails does not make the loop spin; the others are still claimed', () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const bad = makeSchedule(clock.t, { cron: '* * * * *', intervalSeconds: null, nextDueAt: clock.t });
+    repo.insertSchedule(bad);
+    (repo as any).db.prepare(`UPDATE schedules SET cron = 'garbage' WHERE id = ?`).run(bad.id);
+    const good = makeSchedule(clock.t, { intervalSeconds: 1, nextDueAt: clock.t + 500 });
+    repo.insertSchedule(good);
+    const sch = make();
+    sch.start();
+    // Before the fix, the overdue bad schedule made every delay 0: thousands of ticks here.
+    vi.advanceTimersByTime(999);
+    expect(logs.events('schedule.claim_failed')).toHaveLength(1);
+    clock.advance(1000);
+    vi.advanceTimersByTime(1);
+    expect(logs.events('schedule.claim_failed')).toHaveLength(2); // one retry per full tick
+    expect(runsOf(good.id)).toHaveLength(1); // claimed at most one tick late, not lost
+    sch.stop();
+  });
+
+  it('bug B: failed ticks are spaced one full tick apart even while a schedule is overdue', () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    repo.insertSchedule(makeSchedule(clock.t, { nextDueAt: clock.t - MIN })); // overdue: nextDelay() would be 0
+    vi.spyOn(repo, 'dueSchedules').mockImplementation(() => {
+      throw new Error('disk I/O error');
+    });
+    const sch = make({ maxConsecutiveFailures: 3 });
+    sch.start();
+    // Before the fix, all three failures and the fatal exit happened at once.
+    vi.advanceTimersByTime(999);
+    expect(logs.events('tick.failed')).toHaveLength(1);
+    expect(fatal).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(2001);
+    expect(logs.events('tick.failed')).toHaveLength(3);
+    expect(fatal).toHaveBeenCalledTimes(1);
+  });
+
+  it('if the delay query fails after a good tick, the loop waits a full tick and keeps going', () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    vi.spyOn(repo, 'minNextDueAt').mockImplementationOnce(() => {
+      throw new Error('disk I/O error');
+    });
+    const sch = make();
+    sch.start();
+    expect(afterTick).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(999);
+    expect(afterTick).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(1);
+    expect(afterTick).toHaveBeenCalledTimes(2); // not crashed, not stopped
+    expect(fatal).not.toHaveBeenCalled();
+    sch.stop();
+  });
+
   it('a success resets the failure count', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const spy = vi.spyOn(repo, 'dueSchedules');

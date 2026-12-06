@@ -43,6 +43,8 @@ export class Scheduler {
   private running = false;
   private _lastTickAt: number | null = null;
   private consecutiveFailures = 0;
+  /** Set by tick() when a schedule's claim failed; its next_due_at did not move, so it is still overdue. */
+  private claimFailed = false;
 
   constructor(
     private readonly repo: Repository,
@@ -80,10 +82,12 @@ export class Scheduler {
   /** Only reached while running: start() sets the flag first, wake() checks it, stop() cancels the timer. */
   private loop(): void {
     this.timer = undefined;
+    let failed = false;
     try {
       this.tick();
       this.consecutiveFailures = 0;
     } catch (err) {
+      failed = true;
       // A failed tick changes nothing (the transaction rolled back); the next tick retries. If it
       // keeps failing (disk full, DB broken), staying up would only look alive: /healthz goes
       // unhealthy, but Docker does not restart unhealthy containers. So exit, restart, recover.
@@ -95,7 +99,10 @@ export class Scheduler {
         return;
       }
     }
-    this.timer = setTimeout(() => this.loop(), this.nextDelay());
+    // After a failure, wait a full tick. Whatever failed is usually still overdue, so nextDelay()
+    // would be 0: the loop would spin at full CPU, flood the log, and burn through
+    // maxConsecutiveFailures in milliseconds instead of ~maxConsecutiveFailures ticks (DESIGN.md §6.8b).
+    this.timer = setTimeout(() => this.loop(), failed || this.claimFailed ? this.opts.maxTickMs : this.nextDelay());
   }
 
   private nextDelay(): number {
@@ -130,6 +137,7 @@ export class Scheduler {
       return done;
     });
     this._lastTickAt = now;
+    this.claimFailed = failures.length > 0;
 
     for (const f of failures) {
       this.log.error({ event: 'schedule.claim_failed', schedule_id: f.schedule.id, err: f.err }, 'could not claim due schedule; skipped this tick');

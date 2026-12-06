@@ -436,6 +436,7 @@ cancels a pending run of a deleted schedule instead of starting it (§6.25, revi
 
 ### 4.7 The tick loop
 Sleep until `min(next_due_at)`, capped at 1 s, and wake early when a schedule is created or resumed.
+After a failed tick or a failed claim, sleep the full 1 s (§6.8b, §6.18a).
 Each tick claims every due schedule in **one** transaction. Times are stored in UTC ms; cron is
 evaluated in the schedule's timezone by `croner`.
 
@@ -519,6 +520,9 @@ construction. No separate `Idempotency-Key` header is needed.
     Docker does not restart unhealthy containers, so the service would only *look* alive. After
     `MAX_TICK_FAILURES` (default 30, ~30 s) failed ticks in a row it exits non-zero; Docker restarts
     it and recovery runs. One success resets the count. *(Found in the post-implementation audit.)*
+    After a failed tick the loop waits a full `MAX_TICK_MS` before retrying, so "30 failures" really
+    means ~30 s. *Review fix:* before, an overdue schedule made the next delay 0, so all 30 failures
+    (and the exit) happened within milliseconds, and a brief disk hiccup became a restart loop.
 8c. Starting a run fails (T2 write error). → Its transaction rolled back, so the run is still
     `pending`. The error is logged and the executor retries on every tick (the scheduler pokes it
     each tick). Before the audit, the error escaped and nothing retried it until another event.
@@ -545,7 +549,11 @@ construction. No separate `Idempotency-Key` header is needed.
 18a. One schedule's claim throws (e.g. a stored cron that a library upgrade now rejects). → Each
     schedule is claimed inside its own SAVEPOINT: that schedule is skipped and logged
     (`schedule.claim_failed`), every other schedule is still claimed. Before the audit, one bad
-    schedule rolled back the whole tick, every tick.
+    schedule rolled back the whole tick, every tick. *Review fix:* the failed schedule's
+    `next_due_at` doesn't move, so it stays overdue and the next delay was 0: the loop spun at full
+    CPU and logged thousands of failures a second. Now a tick with a failed claim is followed by a
+    full `MAX_TICK_MS` wait. Trade-off: while a schedule is broken, other schedules may be claimed
+    up to one tick (1 s) late; lateness is recorded on the run.
 
 **Execution**
 
@@ -691,6 +699,9 @@ violation.
 A later code review (reading the code against this document, not a test) found bugs in code that
 had 100 % coverage:
 - A deleted schedule's job re-ran after a graceful restart (§6.25).
+- The tick loop could spin at full CPU: after a failed claim (§6.18a) or a failed tick (§6.8b),
+  an overdue schedule made the next delay 0. The existing tick-failure test missed it because its
+  mock also made the delay query fail, which happened to give the safe delay.
 
 Each has a regression test that fails on the old code. Coverage shows that every line ran; it does
 not show that every behaviour was checked.
