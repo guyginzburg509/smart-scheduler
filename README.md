@@ -181,4 +181,4 @@ llm-log/        the prompts used to build this, unedited, with the commits they 
 
 ## Notes
 
-I spent about 4 hours on this tasks, 1.5 hours of them on the design and everything related to it.
+I spent about 4 hours on this task, 1.5 hours of them on the design and everything related to it.
