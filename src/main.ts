@@ -98,9 +98,13 @@ async function main(config: Config): Promise<void> {
     },
   });
 
+  // Listen BEFORE running anything: if the port is taken, the process exits here having started
+  // no job. Starting jobs first would leave a just-started command orphaned by that exit, and its
+  // re-attempt on the next boot would be a duplicate for nothing. /healthz answers 503 for the few
+  // milliseconds until the first tick.
+  await app.listen({ host: config.BIND_HOST, port: config.PORT });
   executor.pump(); // runs left pending by an earlier boot go first
   scheduler.start();
-  await app.listen({ host: config.BIND_HOST, port: config.PORT });
   log.info({ event: 'ready', port: config.PORT }, 'scheduler ready');
 
   // 4. Graceful shutdown (deploys): DESIGN.md §4.6. A second signal exits at once.

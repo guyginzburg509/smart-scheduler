@@ -425,7 +425,11 @@ will be a per-schedule choice.
    This is the one deliberate exception to at-least-once, and it is stated in §1.
 4. Runs left `pending` by an earlier boot (claimed, never started) need no special step: they are
    ordinary queue entries, and the executor starts them first because their `due_at` is oldest.
-5. Start the executor, then the tick loop, then mark the service ready.
+5. Open the HTTP port, then start the executor, then the tick loop. *Review fix:* the port used to
+   open last, so if it was taken (say, a second copy started by mistake) the process exited just
+   after starting jobs, leaving them orphaned and re-run on the next boot as duplicates for nothing.
+   Now a taken port stops the boot before any job starts. Recovery (steps 1–3) still runs first;
+   it only touches the DB and orphans of the *previous* boot, so it is safe to repeat.
 
 ### 4.6 Graceful shutdown (SIGTERM, e.g. a deploy)
 Stop claiming, stop accepting HTTP, wait up to `SHUTDOWN_GRACE_SECONDS` for running children; for

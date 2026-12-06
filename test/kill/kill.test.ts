@@ -1,3 +1,4 @@
+import { createServer } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { FaultPoint } from '../../src/faults.js';
 import { POSIX, Service, Workspace, checkGuarantee, snapshot, waitFor } from './harness.js';
@@ -130,6 +131,51 @@ describe.runIf(POSIX)('kill test', () => {
     } else {
       expect(ran).toEqual(executed);
     }
+    expect(checkGuarantee(ws)).toEqual([]);
+  });
+
+  it('a boot that cannot open its port exits before starting any job (no duplicate for nothing)', async () => {
+    ws = new Workspace();
+    svc = await Service.start(ws);
+    await svc.waitHealthy();
+    const created = await svc.api('POST', '/v1/schedules', { name: 'port-clash', interval_seconds: 1, command: ws.markerCommand(1) });
+    const scheduleId = created.body.id as string;
+    const s1 = svc;
+    const run = await waitFor('a running run', async () => {
+      const r = await s1.api('GET', `/v1/schedules/${scheduleId}/runs`);
+      return (r.body.items as any[]).find((x) => x.status === 'running');
+    });
+    await svc.kill(); // crash mid-run: on the next boot this run is due for a re-attempt
+
+    // Something else holds the port (e.g. a second copy started by mistake).
+    const blocker = createServer();
+    await new Promise<void>((r) => blocker.listen(0, '127.0.0.1', r));
+    const port = (blocker.address() as { port: number }).port;
+    try {
+      svc = await Service.start(ws, { env: { PORT: String(port) } });
+      const exit = await svc.waitExit();
+      expect(exit.code).not.toBe(0);
+    } finally {
+      blocker.close();
+    }
+    await new Promise((r) => setTimeout(r, 1500)); // time for any wrongly started command to write its marker
+
+    // Before the fix, the failed boot started attempt 2 and then exited, orphaning it.
+    const db = ws.db();
+    const attempts = db.prepare('SELECT attempt_no FROM run_attempts WHERE run_id = ?').all(run.id) as { attempt_no: number }[];
+    db.close();
+    expect(attempts.map((a) => a.attempt_no)).toEqual([1]);
+    expect(ws.readMarkers().filter((m) => m.key === run.idempotency_key && m.kind === 'start').map((m) => m.attempt)).toEqual([1]);
+
+    // A normal boot then recovers as usual.
+    svc = await Service.start(ws);
+    await svc.waitHealthy();
+    const s3 = svc;
+    await waitFor('re-attempt to succeed', async () => {
+      const r = await s3.api('GET', `/v1/runs/${run.id}`);
+      return r.body.status === 'succeeded' ? true : undefined;
+    }, 20_000);
+    await svc.stop();
     expect(checkGuarantee(ws)).toEqual([]);
   });
 });
