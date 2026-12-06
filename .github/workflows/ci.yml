@@ -1,0 +1,57 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: typecheck + tests (unit, kill, chaos) + 100% coverage gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      # Builds dist/ (the kill tests run the real service from it), then runs everything with the gate.
+      - run: npm test
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage/
+          if-no-files-found: ignore
+
+  docker:
+    name: docker compose up + healthcheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose up -d --build
+        env:
+          API_TOKEN: ci-token-0123456789abcdef
+      - name: wait until healthy
+        run: |
+          for i in $(seq 1 30); do
+            status=$(docker inspect --format '{{.State.Health.Status}}' smart-scheduler-scheduler-1 || true)
+            echo "health: $status"
+            [ "$status" = healthy ] && exit 0
+            sleep 2
+          done
+          docker compose logs
+          exit 1
+      - name: schedule runs end to end
+        run: |
+          H="Authorization: Bearer ci-token-0123456789abcdef"
+          id=$(curl -sf -X POST localhost:8080/v1/schedules -H "$H" -H 'content-type: application/json' \
+            -d '{"name":"ci-smoke","interval_seconds":1,"command":"echo hello"}' | jq -r .id)
+          sleep 4
+          curl -sf "localhost:8080/v1/schedules/$id/runs" -H "$H" | tee runs.json | jq '.items[] | {due_at, status, exit_code}'
+          jq -e '[.items[] | select(.status == "succeeded")] | length > 0' runs.json
+      - if: always()
+        run: docker compose logs && docker compose down -v

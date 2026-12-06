@@ -70,8 +70,9 @@ async function main(config: Config): Promise<void> {
     systemClock,
     log,
     fault,
-    { maxTickMs: config.MAX_TICK_MS, missedRowsCap: config.MISSED_ROWS_CAP },
+    { maxTickMs: config.MAX_TICK_MS, missedRowsCap: config.MISSED_ROWS_CAP, maxConsecutiveFailures: config.MAX_TICK_FAILURES },
     () => executor.pump(),
+    fatal,
   );
   const service = new ScheduleService(repo, systemClock, log, () => scheduler.wake());
 

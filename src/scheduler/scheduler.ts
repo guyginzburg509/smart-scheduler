@@ -1,6 +1,7 @@
 import type { Logger } from 'pino';
 import type { Clock } from '../clock.js';
 import { timingOf, type Schedule } from '../domain/schedule.js';
+import type { FatalHandler } from '../executor/executor.js';
 import { dueTimesBetween, latestDueBetween, nextDueAfter } from '../domain/timing.js';
 import type { FaultInjector } from '../faults.js';
 import { idempotencyKey, newId } from '../ids.js';
@@ -9,6 +10,8 @@ import type { Repository } from '../repo/repository.js';
 export interface SchedulerOptions {
   maxTickMs: number;
   missedRowsCap: number;
+  /** After this many failed ticks in a row, give up and exit so the service restarts (DESIGN.md §6.8b). */
+  maxConsecutiveFailures: number;
 }
 
 /** What one claim did for one schedule; used for logging after the transaction commits. */
@@ -36,9 +39,10 @@ interface ClaimOutcome {
  *    recorded as `skipped` with reason `overlap`, and logged.
  */
 export class Scheduler {
-  private timer: NodeJS.Timeout | null = null;
+  private timer: NodeJS.Timeout | undefined;
   private running = false;
   private _lastTickAt: number | null = null;
+  private consecutiveFailures = 0;
 
   constructor(
     private readonly repo: Repository,
@@ -46,8 +50,9 @@ export class Scheduler {
     private readonly log: Logger,
     private readonly fault: FaultInjector,
     private readonly opts: SchedulerOptions,
-    /** Called after a tick that created pending runs (wakes the executor). */
-    private readonly onClaimed: () => void,
+    /** Called after every tick (starts pending runs; also retries a start that failed earlier). */
+    private readonly afterTick: () => void,
+    private readonly onFatal: FatalHandler,
   ) {}
 
   get lastTickAt(): number | null {
@@ -61,44 +66,79 @@ export class Scheduler {
 
   stop(): void {
     this.running = false;
-    if (this.timer) clearTimeout(this.timer);
-    this.timer = null;
+    clearTimeout(this.timer);
+    this.timer = undefined;
   }
 
   /** Re-plan the next wake-up now (a schedule was created, resumed or imported). */
   wake(): void {
     if (!this.running) return;
-    if (this.timer) clearTimeout(this.timer);
+    clearTimeout(this.timer);
     this.loop();
   }
 
+  /** Only reached while running: start() sets the flag first, wake() checks it, stop() cancels the timer. */
   private loop(): void {
-    this.timer = null;
-    if (!this.running) return;
+    this.timer = undefined;
     try {
       this.tick();
+      this.consecutiveFailures = 0;
     } catch (err) {
-      // A failed tick changes nothing (the transaction rolled back); the next tick retries.
-      this.log.error({ event: 'tick.failed', err }, 'scheduler tick failed');
+      // A failed tick changes nothing (the transaction rolled back); the next tick retries. If it
+      // keeps failing (disk full, DB broken), staying up would only look alive: /healthz goes
+      // unhealthy, but Docker does not restart unhealthy containers. So exit, restart, recover.
+      this.consecutiveFailures++;
+      this.log.error({ event: 'tick.failed', err, consecutive_failures: this.consecutiveFailures }, 'scheduler tick failed');
+      if (this.consecutiveFailures >= this.opts.maxConsecutiveFailures) {
+        this.running = false;
+        this.onFatal(err, { event: 'tick.failing_repeatedly', consecutive_failures: this.consecutiveFailures });
+        return;
+      }
     }
-    const now = this.clock.now();
-    const next = this.repo.minNextDueAt();
-    const delay = next === null ? this.opts.maxTickMs : Math.min(Math.max(next - now, 0), this.opts.maxTickMs);
-    this.timer = setTimeout(() => this.loop(), delay);
+    this.timer = setTimeout(() => this.loop(), this.nextDelay());
   }
 
-  /** Claims every due schedule. Public so tests can drive it with a fake clock. */
+  private nextDelay(): number {
+    try {
+      const next = this.repo.minNextDueAt();
+      if (next === null) return this.opts.maxTickMs;
+      return Math.min(Math.max(next - this.clock.now(), 0), this.opts.maxTickMs);
+    } catch {
+      return this.opts.maxTickMs;
+    }
+  }
+
+  /**
+   * Claims every due schedule. Public so tests can drive it with a fake clock.
+   *
+   * One transaction for the tick, and a SAVEPOINT (nested transaction) per schedule: if one
+   * schedule's claim throws (say, a cron expression a library upgrade now rejects), only that
+   * schedule is skipped and logged; the others are still claimed.
+   */
   tick(): ClaimOutcome[] {
     const now = this.clock.now();
-    const outcomes = this.repo.transaction(() =>
-      this.repo.dueSchedules(now).map((s) => this.claim(s, now)),
-    );
+    const failures: { schedule: Schedule; err: unknown }[] = [];
+    const outcomes = this.repo.transaction(() => {
+      const done: ClaimOutcome[] = [];
+      for (const s of this.repo.dueSchedules(now)) {
+        try {
+          done.push(this.repo.transaction(() => this.claim(s, now)));
+        } catch (err) {
+          failures.push({ schedule: s, err });
+        }
+      }
+      return done;
+    });
     this._lastTickAt = now;
-    if (outcomes.length === 0) return outcomes;
 
-    this.fault('after_claim');
-    for (const o of outcomes) this.logOutcome(o);
-    if (outcomes.some((o) => o.status === 'pending')) this.onClaimed();
+    for (const f of failures) {
+      this.log.error({ event: 'schedule.claim_failed', schedule_id: f.schedule.id, err: f.err }, 'could not claim due schedule; skipped this tick');
+    }
+    if (outcomes.length > 0) {
+      this.fault('after_claim');
+      for (const o of outcomes) this.logOutcome(o);
+    }
+    this.afterTick();
     return outcomes;
   }
 

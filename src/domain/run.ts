@@ -54,13 +54,3 @@ export interface RunView extends Run {
   signal: string | null;
   firstStartedAt: number | null;
 }
-
-export const FINAL_RUN_STATUSES: readonly RunStatus[] = [
-  'succeeded',
-  'failed',
-  'timed_out',
-  'skipped',
-  'missed',
-  'canceled',
-  'abandoned',
-];

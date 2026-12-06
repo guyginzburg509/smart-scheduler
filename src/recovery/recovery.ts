@@ -1,5 +1,7 @@
 import type { Logger } from 'pino';
 import type { Clock } from '../clock.js';
+import type { RunView } from '../domain/run.js';
+import type { Schedule } from '../domain/schedule.js';
 import type { ProcessProbe } from '../executor/processProbe.js';
 import type { Repository } from '../repo/repository.js';
 
@@ -46,24 +48,21 @@ export function recover(
     const now = clock.now();
     const outcome = repo.transaction(() => {
       repo.interruptAttempt(a.id, 'crash', now);
-      const run = repo.getRun(a.runId);
-      /* v8 ignore next -- attempts always reference an existing run (foreign key) */
-      if (!run) return null;
-      const schedule = repo.getSchedule(run.scheduleId);
+      // Foreign keys guarantee both exist: attempt → run → schedule (schedules are only soft-deleted).
+      const run = repo.getRun(a.runId) as RunView;
+      const schedule = repo.getSchedule(run.scheduleId) as Schedule;
       const crashes = repo.countCrashInterrupts(run.id);
       if (crashes >= opts.maxCrashAttempts) {
         repo.settleInterruptedRun(run.id, 'abandoned', `crash-retry cap reached (${crashes} attempts interrupted by crashes)`, now);
         return { run, status: 'abandoned' as const, crashes };
       }
-      if (!schedule || schedule.deletedAt !== null) {
+      if (schedule.deletedAt !== null) {
         repo.settleInterruptedRun(run.id, 'canceled', 'schedule deleted', now);
         return { run, status: 'canceled' as const, crashes };
       }
       repo.settleInterruptedRun(run.id, 'pending', null, now);
       return { run, status: 'pending' as const, crashes };
     });
-    /* v8 ignore next */
-    if (!outcome) continue;
 
     report.interrupted++;
     if (outcome.status === 'pending') report.requeued++;

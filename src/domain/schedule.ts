@@ -75,7 +75,11 @@ const envMap = <V extends z.ZodType>(value: V) =>
     }
   });
 
-const envValue = z.string().max(4096);
+/** A NUL byte can't be passed to a process (spawn would throw), so it is rejected at the door. */
+const noNul = (s: string) => !s.includes('\0');
+const NUL_MESSAGE = 'must not contain NUL bytes';
+
+const envValue = z.string().max(4096).refine(noNul, NUL_MESSAGE);
 
 /**
  * @param secretValue in an import, a secret value may be `null`, meaning "keep the value the
@@ -95,13 +99,15 @@ const makeScheduleInput = <V extends z.ZodType<string | null>>(secretValue: V) =
       command: z
         .string()
         .max(8192)
-        .refine((c) => c.trim().length > 0, 'must not be empty'),
+        .refine((c) => c.trim().length > 0, 'must not be empty')
+        .refine(noNul, NUL_MESSAGE),
       env: envMap(envValue).default({}),
       secret_env: envMap(secretValue).default({}),
       cwd: z
         .string()
         .max(1024)
         .refine((p) => p.startsWith('/'), 'must be an absolute path')
+        .refine(noNul, NUL_MESSAGE)
         .nullish(),
       timeout_seconds: z
         .int()

@@ -6,13 +6,15 @@
   "type": "module",
   "main": "dist/main.js",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.12"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "start": "node dist/main.js",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run"
+    "typecheck": "tsc -p tsconfig.test.json",
+    "test": "npm run build && vitest run --coverage",
+    "test:unit": "vitest run test/unit",
+    "test:docker": "docker compose --profile test run --rm --build tests"
   },
   "dependencies": {
     "better-sqlite3": "^13.2.0",

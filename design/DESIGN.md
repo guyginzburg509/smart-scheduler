@@ -1,8 +1,8 @@
 # DESIGN.md — A scheduler you can trust
 
-> **Status: Design agreed (revision 3). Phase 1 service and Docker setup implemented and tested by
-> hand; automated tests (kill test first), README and CI are next.** Where the implementation
-> changed the design, the section says so ("changed during implementation").
+> **Status: Design agreed (revision 3). Phase 1 implemented, with the kill test, chaos test and
+> unit tests (100 % coverage gate). README and CI are next.** Where the implementation changed
+> the design, the section says so ("changed during implementation", "audit fix").
 > This file is written for whoever picks the service up after me. Once code exists, this file must
 > describe what the code *actually* does. Any section that is still only a plan is marked **(planned)**.
 
@@ -513,6 +513,13 @@ construction. No separate `Idempotency-Key` header is needed.
    *command*.)
 8a. SQLite on a Windows bind mount (Docker Desktop). → WAL locking is unreliable on such mounts,
     so compose uses a **named volume**, never a host bind mount, for `/data`.
+8b. Every tick fails (disk full, DB broken) while the process stays up. → `/healthz` turns `503`, but
+    Docker does not restart unhealthy containers, so the service would only *look* alive. After
+    `MAX_TICK_FAILURES` (default 30, ~30 s) failed ticks in a row it exits non-zero; Docker restarts
+    it and recovery runs. One success resets the count. *(Found in the post-implementation audit.)*
+8c. Starting a run fails (T2 write error). → Its transaction rolled back, so the run is still
+    `pending`. The error is logged and the executor retries on every tick (the scheduler pokes it
+    each tick). Before the audit, the error escaped and nothing retried it until another event.
 9. DB corrupt or unreadable at boot. → Fail fast with a non-zero exit; never start with empty state.
 10. Crash in the middle of an import. → One transaction, so nothing is applied.
 11. Power loss right after a commit. → `synchronous=FULL` makes the commit durable before we act on it.
@@ -520,24 +527,39 @@ construction. No separate `Idempotency-Key` header is needed.
 **Time**
 
 12. Downtime across many due times. → `misfire_policy` (§4.2), gaps visible, row cap.
-13. DST spring-forward (02:30 doesn't exist) and fall-back (01:30 happens twice). → Whatever
-    `croner` does, pinned by tests and documented; the key uses the UTC instant, so two real instants
-    are two runs.
+13. DST. → What `croner` does, **pinned by tests** so a library upgrade can't change it silently:
+    on spring-forward a local time that doesn't exist (`30 2 * * *` in Europe/Berlin on the switch
+    day) fires at **03:00 local**, the first valid instant after the gap (not 03:30, not skipped);
+    on fall-back the repeated hour gives distinct UTC instants. Due times and keys are UTC
+    instants, so two real instants are two runs and one instant is never two.
 14. Wall clock jumps backwards (NTP). → `UNIQUE(schedule_id, due_at)` stops a re-claim;
-    `next_due_at` only moves forward (CAS).
+    `next_due_at` only moves forward (CAS). Run durations use a **monotonic** clock, so a jump
+    during a run can't produce a negative or inflated duration. *(Monotonic durations: audit fix.)*
 15. Wall clock jumps forward. → Treated as a misfire.
 16. Interval drift. → Due times are computed as `anchor + k·interval`, never as `last_finish + interval`.
 17. A cron expression that never fires (`0 0 30 2 *`). → Rejected when the schedule is created.
 18. Many schedules due at the same instant. → One claim transaction plus the bounded pool; lateness
     is recorded.
+18a. One schedule's claim throws (e.g. a stored cron that a library upgrade now rejects). → Each
+    schedule is claimed inside its own SAVEPOINT: that schedule is skipped and logged
+    (`schedule.claim_failed`), every other schedule is still claimed. Before the audit, one bad
+    schedule rolled back the whole tick, every tick.
 
 **Execution**
 
-19. The job hangs. → Timeout, then the group is killed.
+19. The job hangs. → Timeout, then the group is killed. **Limitation:** a process stuck in an
+    uninterruptible kernel wait survives even `SIGKILL`; its attempt then stays `running` until
+    the next restart's recovery.
 20. The job floods stdout. → Always drained; only the last 4 KB is kept (§4.4).
 21. The job reads stdin. → `ignore` (it gets EOF).
 22. The `cwd` was removed after the schedule was created. → `spawn_failed` with the reason.
-23. Non-UTF-8 output. → Stored as bytes, decoded leniently in the API.
+22a. `spawn()` itself throws after the attempt was committed (Node throws synchronously on some
+    invalid arguments, e.g. a NUL byte). → Caught and recorded as `spawn_failed`, so the attempt
+    never stays `running`. NUL bytes in command, env and cwd are also rejected at creation.
+    *(Audit fix: before it, the attempt stayed `running` for the rest of the boot and blocked the
+    schedule.)*
+23. Non-UTF-8 output. → Phase 1 only logs the 4 KB tail (debug level), decoded as UTF-8 with
+    replacement characters; nothing is stored. Storing raw bytes belongs to output capture (phase 2).
 24. Overlap. → §4.3.
 25. Schedule paused or deleted while it has a pending or running run. → Pending runs are canceled
     with a reason; a running one is allowed to finish. If the service crashes during that run,
@@ -580,6 +602,14 @@ construction. No separate `Idempotency-Key` header is needed.
     moving a schedule between environments needs no secret handling at all. Candidate for phase 2.
 33. SQL injection. → Parameterized statements only.
 
+**Deployment**
+
+34. Two service instances pointed at the same database file (e.g. two compose projects sharing a
+    volume). → **Not guarded; documented limitation.** The brief says to assume one instance. The
+    DB constraints still prevent a due time from being claimed twice, but recovery in one instance
+    would treat the other's running attempts as crashed. A guard (an exclusive lock on the DB file
+    at boot) is a small next step.
+
 ---
 
 ## 7. Testing strategy
@@ -587,22 +617,70 @@ construction. No separate `Idempotency-Key` header is needed.
 The brief scores tests on whether they go at the **hard parts**. Coverage comes second, but it is
 enforced.
 
-| Layer | What | How |
+### 7.1 The kill test and the chaos test (`test/kill/`)
+
+Nothing is mocked. The harness (`test/kill/harness.ts`) starts the **real built service**
+(`node dist/main.js`) as a separate OS process with its own temp database, talks to it over HTTP,
+and kills it with real signals. Commands write `start <key> <attempt>` / `end <key> <attempt>
+<code>` to a marker file, so every execution leaves its own record, independent of the DB.
+
+| Test | What it does | What it proves |
 |---|---|---|
-| **Kill tests (the headline)** | For each crash point in §4.1: start the real service (`node dist/main.js`, temp DB), create a schedule whose command appends `$SCHEDULER_IDEMPOTENCY_KEY:start/end` to a marker file and sleeps; `SIGKILL` the service **and its process group** at the chosen point (via `SCHEDULER_FAULT`, or by polling for the `running` state); restart; then assert: (a) every due time in the window has exactly one `runs` row; (b) every run ends in a final state; (c) a duplicate execution appears only as an `interrupted` attempt plus a later one with the same key; (d) the marker file matches the DB exactly. | Vitest, child processes, Linux |
-| **Randomized kill loop** | Kill at random times N times in a row (seeded) against an every-second schedule; the same invariants must hold after each restart. A lightweight first version of the chaos mode. | Same harness |
-| **Orphan test** | Kill only the service, so the child survives; on restart, recovery must kill the child before re-running. | Same harness |
-| **Unit** | Next-due-time computation (cron, interval, timezones, DST, property-based with `fast-check`), state-machine transitions, CAS conflicts, misfire and overlap policies, recovery decisions, the poison-pill cap, import validation, cursor encoding, env sanitizing. | Fake `Clock`, `Spawner`, `ProcessProbe`; in-memory SQLite |
-| **API** | Every route, every error code, pagination order and stability while rows are being inserted, import atomicity. | `fastify.inject()` |
-| **Container smoke** | `docker compose up`, create a schedule, `docker kill`, `docker compose up`, check history. | CI job |
+| **Headline kill test** | Waits until a command is really running, `SIGKILL`s the service from outside, restarts it. | Attempt 1 `interrupted` (crash), attempt 2 `succeeded`, **same idempotency key**, `possible_duplicate: true`, different boot ids; recovery killed the orphaned command (`start1` with no `end1` in the marker file). |
+| **One test per crash point** | `SCHEDULER_FAULT` makes the service `SIGKILL` itself exactly at CP1–CP5 (§4.1). | Each row of the crash table holds: e.g. `after_start` → the command never ran but the run shows a possible duplicate; `after_spawn` → the orphan can't be found and runs twice, visibly; `while_running` → the orphan is killed before it finishes; `before_finish` → re-run, visibly. |
+| **Chaos test** | 12 rounds (default) of: `SIGKILL` at a random moment, a random crash point, or a graceful `SIGTERM`; three schedules, one overlapping, two whose commands fail at random. Seeded; the seed is printed and in every failure message (`CHAOS_SEED`, `CHAOS_ROUNDS`). | After a final clean run, **every invariant** below over the whole history. Also asserts it actually crashed things (at least one crash interruption), so it can't pass vacuously. |
 
-Coverage: Vitest v8. The goal is **100 % of `src/`**, enforced in CI. If a line truly can't be
-reached in a test, it carries an explicit `/* v8 ignore */` with a reason, never a silent exclusion.
-One command: `npm test` (unit + API + kill tests). CI runs it on Ubuntu, then the container smoke test.
+The invariants (`checkGuarantee` in the harness), i.e. the guarantee written as checks:
+1. A due time is never claimed twice (one run per `(schedule, due_at)`).
+2. **No execution is unrecorded**: every `start` marker matches an attempt row. This is "never
+   quietly run twice".
+3. A run that executed more than once has `attempt_count > 1` (visible as `possible_duplicate`).
+4. Recorded results are true: an attempt recorded `succeeded`/`failed` has exactly one `end`
+   marker, with the same exit code.
+5. **Nothing is lost silently**: consecutive due times of an interval schedule are exactly one
+   interval apart (missed and skipped due times are rows too, so a gap would be a lost run).
+6. Nothing is stuck: no attempt is still `running` after a graceful stop.
+7. `abandoned` only after `MAX_CRASH_ATTEMPTS` crash interruptions.
 
-Note: the kill tests depend on POSIX signals and process groups. They run in Linux (CI and Docker),
-not natively on Windows. `npm run test:docker` runs the whole suite inside a container for local
-use on Windows.
+**Stability.** "Passes once" is not the bar. Before this was committed: the kill tests 3× in a row,
+the chaos test 8× with fresh random seeds at 20 rounds each (~170 crashes/restarts, every crash
+point hit, outside `SIGKILL`s and graceful stops mixed in), and again after the final code changes;
+zero failures and zero invariant violations.
+
+### 7.2 Unit and API tests (`test/unit/`)
+
+Fake `Clock`, `Spawner` and `ProcessProbe`; in-memory SQLite. They go after the failure paths:
+write-ahead order (the DB says `running` before the command starts), every outcome (exit code,
+signal, spawn error, `spawn()` throwing), timeout escalation `SIGTERM` → `SIGKILL`, the result
+write failing (fatal handler), T2 failing (retried), the concurrency cap, graceful shutdown in both
+outcomes and the race where a command finishes exactly as the grace period ends; recovery (orphan
+kill only when pid **and** start time match, the crash cap, shutdowns not counting, deleted
+schedules, idempotency); misfire with and without the row cap, overlap skip, a duplicate claim
+rejected by the DB, a broken schedule isolated by its savepoint, repeated tick failures → exit; DST
+pinned; validation of every input rule; import atomicity, dry run, secrets; every API route and
+error code; a damaged DB file and a failed integrity check. Real-process tests (`ShellSpawner`,
+`/proc` probe) run on Linux.
+
+### 7.3 Coverage and how to run
+
+- **100 % of `src/`** (lines, branches, functions, statements), enforced by Vitest's v8 thresholds
+  on Linux. `src/main.ts` is excluded by config: it only wires real dependencies together and runs
+  as a separate process in the kill tests (v8 collects coverage in the test process only). There is
+  exactly **one** `v8 ignore` in `src/` (the executor's compare-and-set guard, which a single
+  process can't fail), and it states why. Other unreachable branches were deleted, not ignored.
+- On Windows the POSIX-only tests are skipped, so the threshold is not applied there (the only
+  place it is relaxed). **`npm run test:docker` runs the full suite, with the gate, on Linux from
+  any OS.** `npm test` runs it natively on Linux/macOS (CI uses it).
+- Vitest 5 needs Node ≥ 22.12 locally.
+
+### 7.4 What writing the tests found
+
+The audit before the tests (DESIGN.md §6 items 8b, 8c, 14, 18a, 22a) found five failure-handling
+gaps, two of which could leave a run stuck as `running`. Writing the tests then found: dead code
+(an unused constant, unreachable guards in the scheduler and in recovery) flagged by the coverage
+gate and removed rather than excluded; a DST expectation that was wrong (croner fires the missing 02:30 at
+03:00, now pinned); and two of the tests' own mistakes. The chaos test has not found a guarantee
+violation.
 
 ---
 
@@ -701,7 +779,8 @@ entry for each.
 2. Retries with exponential backoff and full jitter (`not_before` on `runs`; a retry is just another
    attempt with the same key).
 3. Output capture (`stdout_tail`/`stderr_tail` columns already in the schema).
-4. Chaos mode (`CHAOS=1`: random self-`SIGKILL` + random command failure), plus the bugs it found.
+4. Chaos mode in the service itself (`CHAOS=1`: random self-`SIGKILL` + random command failure).
+   The test-level chaos (§7.1) already exists in phase 1; this would make it a runtime mode.
 
 ---
 

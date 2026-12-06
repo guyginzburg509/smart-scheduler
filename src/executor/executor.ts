@@ -25,6 +25,7 @@ interface Started {
   attemptId: string;
   attemptNo: number;
   startedAt: number;
+  startedMono: number;
 }
 
 interface Active extends Started {
@@ -64,12 +65,20 @@ export class Executor {
     return this.active.size;
   }
 
-  /** Starts as many pending runs as the pool allows. Safe to call any time. */
+  /**
+   * Starts as many pending runs as the pool allows. Safe to call any time, and never throws: if T2
+   * fails (e.g. the DB can't write), its transaction rolled back, the run is still `pending`, and the
+   * next call retries it. The scheduler calls this on every tick, so "next call" is at most one tick away.
+   */
   pump(): void {
-    while (!this.stopping && this.active.size < this.opts.maxConcurrent) {
-      const started = this.startNext();
-      if (!started) return;
-      this.launch(started);
+    try {
+      while (!this.stopping && this.active.size < this.opts.maxConcurrent) {
+        const started = this.startNext();
+        if (!started) return;
+        this.launch(started);
+      }
+    } catch (err) {
+      this.log.error({ event: 'executor.start_failed', err }, 'could not start a pending run; will retry');
     }
   }
 
@@ -85,8 +94,27 @@ export class Executor {
       /* v8 ignore next -- single process: nothing else can take the run between SELECT and UPDATE */
       if (attemptNo === null) return null;
       this.repo.insertAttempt({ id: attemptId, runId: run.id, attemptNo, bootId: this.opts.bootId, startedAt: now });
-      return { run, schedule, attemptId, attemptNo, startedAt: now };
+      return { run, schedule, attemptId, attemptNo, startedAt: now, startedMono: this.clock.monotonic() };
     });
+  }
+
+  /**
+   * After T2 committed, the attempt MUST end in a recorded result, even if starting the command
+   * throws (e.g. Node's spawn() throws synchronously on some invalid arguments). Otherwise the
+   * attempt would stay `running` in this boot forever and block its schedule.
+   */
+  private spawnSafely(s: Started): ChildHandle {
+    try {
+      return this.spawner.spawn({ command: s.schedule.command, cwd: s.schedule.cwd, env: this.childEnv(s) });
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      return {
+        pid: undefined,
+        exited: Promise.resolve({ kind: 'error', error }),
+        killGroup: () => {},
+        outputTail: () => ({ stdout: '', stderr: '' }),
+      };
+    }
   }
 
   private launch(s: Started): void {
@@ -97,11 +125,7 @@ export class Executor {
     );
     this.fault('after_start');
 
-    const handle = this.spawner.spawn({
-      command: s.schedule.command,
-      cwd: s.schedule.cwd,
-      env: this.childEnv(s),
-    });
+    const handle = this.spawnSafely(s);
     this.fault('after_spawn');
 
     if (handle.pid !== undefined) {
@@ -139,7 +163,8 @@ export class Executor {
     a.handle.killGroup('SIGKILL');
 
     const now = this.clock.now();
-    const result = toResult(exit, timedOut, now, now - a.startedAt);
+    const durationMs = Math.round(this.clock.monotonic() - a.startedMono);
+    const result = toResult(exit, timedOut, now, durationMs);
     const { runStatus, reason } = runOutcome(result);
     this.fault('before_finish');
 

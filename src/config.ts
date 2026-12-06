@@ -28,6 +28,8 @@ const ConfigSchema = z
     KILL_GRACE_SECONDS: int(0, 300, 10),
     /** The tick loop never sleeps longer than this. */
     MAX_TICK_MS: int(50, 60_000, 1000),
+    /** Failed ticks in a row before the service exits so it restarts (DESIGN.md §6.8b). */
+    MAX_TICK_FAILURES: int(1, 10_000, 30),
     /** Max `missed` rows written per schedule per catch-up (protects the DB after a long outage). */
     MISSED_ROWS_CAP: int(0, 10_000, 100),
     SCHEDULER_SHELL: z.string().min(1).default('/bin/sh'),
