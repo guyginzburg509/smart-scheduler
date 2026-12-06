@@ -570,7 +570,8 @@ construction. No separate `Idempotency-Key` header is needed.
     *(Audit fix: before it, the attempt stayed `running` for the rest of the boot and blocked the
     schedule.)*
 23. Non-UTF-8 output. → Phase 1 only logs the 4 KB tail (debug level), decoded as UTF-8 with
-    replacement characters; nothing is stored. Storing raw bytes belongs to output capture (phase 2).
+    replacement characters; nothing is stored. The tail is cut on a character boundary, so a valid
+    multi-byte character is never split in half by the trimming (*review fix*). Storing raw bytes belongs to output capture (phase 2).
 24. Overlap. → §4.3.
 25. Schedule paused or deleted while it has a pending or running run. → Pending runs are canceled
     with a reason; a running one is allowed to finish. If the service crashes during that run,

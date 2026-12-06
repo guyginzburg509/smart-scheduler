@@ -26,13 +26,20 @@ export interface Spawner {
   spawn(req: SpawnRequest): ChildHandle;
 }
 
-const TAIL_BYTES = 4096;
+export const TAIL_BYTES = 4096;
 
-class Tail {
+/** Keeps the last TAIL_BYTES of a stream. Exported for tests. */
+export class Tail {
   private buf = Buffer.alloc(0);
   push(chunk: Buffer): void {
     this.buf = Buffer.concat([this.buf, chunk]);
-    if (this.buf.length > TAIL_BYTES) this.buf = this.buf.subarray(this.buf.length - TAIL_BYTES);
+    if (this.buf.length > TAIL_BYTES) {
+      // Cut on a character boundary: skip UTF-8 continuation bytes (10xxxxxx), so the tail never
+      // starts with half a character (which would decode as U+FFFD).
+      let start = this.buf.length - TAIL_BYTES;
+      while (start < this.buf.length && ((this.buf[start] as number) & 0xc0) === 0x80) start++;
+      this.buf = this.buf.subarray(start);
+    }
   }
   toString(): string {
     return this.buf.toString('utf8');
